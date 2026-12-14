@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Agent 是怎么用工具的？ · 分步演示</title>
+<!--
+  示例主题：Agent 的工具调用循环（六步演示）
+  页面结构：标题与案例 → 两栏（左：稳定总图＋角色说明＋当前步骤说明＋导航；右：上下文面板）→ 页脚
+  写法要点：全部内容放在脚本开头的 steps 数组里；每次只调用 render() 按“第 i 步”整体重绘，
+  不依赖上一步留下的状态，所以回退能完全还原。换成别的主题时，改 steps 数组和总图的 SVG 即可。
+-->
+<style>
+  /* ---------- 页面骨架 ---------- */
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 16px/1.7 system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+    color: #1f2730;
+    background: #fff;
+  }
+  .page { max-width: 1000px; margin: 0 auto; padding: 28px 24px; }
+  h1 { font-size: 26px; line-height: 1.3; margin: 0 0 6px; }
+  .subtitle { margin: 0 0 14px; font-size: 15px; color: #55606c; }
+  .sim {
+    display: inline-block; padding: 0 8px; border: 1px solid #c5cdd6; border-radius: 4px;
+    font-size: 13px; line-height: 1.6; vertical-align: 1px;
+  }
+  .case {
+    margin: 0 0 20px; padding: 10px 14px;
+    font-size: 15px; line-height: 1.65;
+    border: 1px solid #d8dee6; border-radius: 8px; background: #fafbfc;
+    overflow-wrap: anywhere;
+  }
+  .case p { margin: 0; }
+  .case p + p { margin-top: 2px; }
+  code { font-family: Consolas, "Courier New", monospace; font-size: .9em; background: #eef1f4; padding: 1px 5px; border-radius: 4px; white-space: nowrap; }
+  a { color: #17497e; }
+
+  /* 桌面两栏：左＝总图＋角色说明＋当前步骤说明，右＝上下文面板；窄屏上下堆叠 */
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; align-items: start; }
+  .col { min-width: 0; display: flex; flex-direction: column; gap: 20px; }
+  .card { min-width: 0; border: 1px solid #d8dee6; border-radius: 8px; padding: 14px 16px; background: #fff; }
+  h2 { font-size: 18px; line-height: 1.4; margin: 0; }
+  @media (min-width: 860px) {
+    .layout { grid-template-columns: minmax(0, 1fr) 360px; gap: 28px; }
+  }
+  /* 桌面且视口够高：面板吸顶，消息区留出固定高度，方便看着上下文一条条变多。
+     视口矮时不吸顶，否则面板比屏幕高，最新的消息会被挡在屏幕外 */
+  @media (min-width: 860px) and (min-height: 800px) {
+    .panel { position: sticky; top: 16px; }
+    .ctx { min-height: 560px; }
+  }
+  @media (max-width: 859px) {
+    .page { padding: 20px 16px; }
+    h1 { font-size: 22px; }
+  }
+
+  /* ---------- 稳定总图 ---------- */
+  .fig-title { margin: 0 0 4px; font-size: 15px; font-weight: 600; color: #55606c; }
+  .figure { padding: 10px 12px 12px; }
+  svg { display: block; width: 100%; max-width: 450px; height: auto; margin: 0 auto; }
+  svg text { fill: #34404d; }
+  .t-name { font-size: 16px; text-anchor: middle; }
+  .t-sub { font-size: 13px; fill: #5a6572; text-anchor: middle; }
+  .t-edge { font-size: 14px; }
+  .t-bound { font-size: 13px; fill: #5a6572; text-anchor: end; }
+  /* 窄屏时总图整体缩小，把字号调大一点抵消 */
+  @media (max-width: 560px) {
+    .figure { padding: 6px 6px 8px; }
+    .t-name { font-size: 19px; }
+    .t-sub { font-size: 16px; }
+    .t-edge { font-size: 17px; }
+    .t-bound { font-size: 16px; }
+  }
+  .bound { fill: none; stroke: #8a949f; stroke-width: 1.5; stroke-dasharray: 6 5; }
+
+  /* 高亮不只换颜色：透明度、描边粗细、底色、加粗一起变 */
+  .node { opacity: .35; }
+  .node rect { fill: #fff; stroke: #98a2ae; stroke-width: 1.5; }
+  .node.on { opacity: 1; }
+  .node.on rect { fill: #e6f0fc; stroke: #17497e; stroke-width: 3; }
+  .node.on .t-name { font-weight: 700; fill: #0f2d4c; }
+
+  .edge { opacity: .35; }
+  .edge line { stroke: #7d8794; stroke-width: 1.5; }
+  .edge .head { fill: #7d8794; }
+  .edge .pill { fill: none; }
+  .edge.on { opacity: 1; }
+  .edge.on line { stroke: #17497e; stroke-width: 3; }
+  .edge.on .head { fill: #17497e; }
+  .edge.on .pill { fill: #d9e7f8; }
+  .edge.on .t-edge { font-weight: 700; fill: #0f2d4c; }
+
+  /* 角色说明：紧跟总图，常显 */
+  .roles {
+    list-style: none; margin: 10px 0 0; padding: 10px 0 0; border-top: 1px solid #e3e7ec;
+    font-size: 14.5px; line-height: 1.6; display: grid; gap: 4px;
+  }
+
+  /* ---------- 当前步骤说明 ---------- */
+  .turn { margin: 0 0 6px; font-size: 14px; color: #55606c; }
+  .turn-value {
+    display: inline-block; margin-left: 6px; padding: 1px 10px;
+    border: 1px solid #17497e; border-radius: 999px; color: #17497e; font-weight: 700;
+  }
+  .step h2 { margin: 0 0 10px; }
+  .facts { margin: 0; display: grid; gap: 8px; }
+  .row { display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 10px; font-size: 15.5px; line-height: 1.65; }
+  .row[hidden] { display: none; }
+  .row dt { padding-top: 2px; font-size: 14px; color: #55606c; }
+  .row dd { margin: 0; overflow-wrap: anywhere; }
+  .row-note { padding: 8px 12px; background: #f6f8fa; border-radius: 6px; }
+
+  /* ---------- 导航 ---------- */
+  .nav { display: flex; flex-direction: column; gap: 10px; }
+  .nav-row { display: flex; align-items: center; justify-content: center; gap: 16px; }
+  .pos { font-size: 15px; white-space: nowrap; }
+  .dots { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+  button {
+    font: inherit; font-size: 15px; color: #1f2730;
+    min-width: 44px; min-height: 40px; padding: 6px 16px;
+    border: 1px solid #8f9aa6; border-radius: 6px; background: #fff; cursor: pointer;
+  }
+  button:hover:enabled { background: #f1f4f8; }
+  button:focus-visible { outline: 3px solid #17497e; outline-offset: 2px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .dot { min-width: 40px; padding: 6px 0; }
+  .dot[aria-current="step"] { background: #17497e; border-color: #17497e; color: #fff; font-weight: 700; }
+
+  /* ---------- 上下文面板（右侧；窄屏在下方） ---------- */
+  .panel { overflow-x: auto; } /* 长内容只在面板内横向滚动，不撑破页面 */
+  .panel-note { margin: 2px 0 0; font-size: 13.5px; line-height: 1.55; color: #55606c; }
+  .meta { margin: 8px 0 12px; font-size: 14px; color: #55606c; }
+  .meta b { color: #1f2730; font-weight: 700; }
+  .ctx { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .ctx li {
+    display: grid; grid-template-columns: 72px minmax(0, 1fr); gap: 8px; align-items: start;
+    padding: 8px 10px; border: 1px solid #e1e5ea; border-radius: 6px;
+    font-size: 15px; line-height: 1.6;
+  }
+  .ctx .tag {
+    display: inline-block; padding: 0 6px; border: 1px solid #b9c2cc; border-radius: 4px;
+    font-size: 13px; line-height: 1.7; text-align: center; white-space: nowrap;
+  }
+  .ctx .body { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .ctx li.m-tool .body { font-family: Consolas, "Courier New", monospace; font-size: 14px; }
+  /* 本步新增的一条：底色＋加粗标签＋加粗左边线，不只靠颜色 */
+  .ctx li.new { border-color: #17497e; border-left-width: 4px; background: #eef4fc; }
+  .ctx li.new .tag { border-color: #17497e; color: #0f2d4c; font-weight: 700; }
+
+  .foot { margin-top: 20px; padding-top: 12px; border-top: 1px solid #e3e7ec; font-size: 13px; line-height: 1.7; color: #55606c; }
+  .foot p { margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header>
+    <h1>Agent 是怎么用工具的？</h1>
+    <p class="subtitle">一次问答的完整过程 · <span class="sim">演示：工具结果为模拟数据</span></p>
+    <div class="case">
+      <p><b>案例</b>：用户问「README 和 CI 配置（<code>.github/workflows/ci.yml</code>）里的 Python 版本一致吗？」</p>
+      <p>Agent 只有一个工具：<code>read_file(路径)</code>。</p>
+      <p>模拟的文件内容：README.md 里写着“需要 Python 3.12”；ci.yml 里写着 <code>python-version: '3.11'</code>。</p>
+    </div>
+  </header>
+
+  <div class="layout">
+    <div class="col">
+
+      <!-- 稳定总图：四个角色和六条箭头的位置写死在 SVG 里，脚本只切换 .on 高亮 -->
+      <section class="card figure" aria-label="稳定总图">
+        <p class="fig-title">总图：四个角色。位置固定不动，每一步只切换高亮。</p>
+        <svg id="fig" viewBox="0 0 424 318" role="img"
+             aria-label="总图：用户、Agent 程序、大模型、工具四个角色以及它们之间带含义的箭头。Agent 程序和工具在“你的程序”虚线框内，大模型在框外、在云端。">
+          <!-- 边界：Agent 程序和工具在你的机器上；大模型在框外 -->
+          <rect class="bound" x="88" y="110" width="330" height="108" rx="10"/>
+          <text class="t-bound" x="406" y="128">你的程序（本机或服务器）</text>
+
+          <!-- 四个角色 -->
+          <g id="n-user" class="node">
+            <rect x="100" y="8" width="120" height="52" rx="8"/>
+            <text class="t-name" x="160" y="40">用户</text>
+          </g>
+          <g id="n-agent" class="node">
+            <rect x="100" y="144" width="120" height="52" rx="8"/>
+            <text class="t-name" x="160" y="166">Agent 程序</text>
+            <text class="t-sub" x="160" y="185">（运行时）</text>
+          </g>
+          <g id="n-tool" class="node">
+            <rect x="308" y="144" width="98" height="52" rx="8"/>
+            <text class="t-name" x="357" y="166">工具</text>
+            <text class="t-sub" x="357" y="185">（读文件）</text>
+          </g>
+          <g id="n-model" class="node">
+            <rect x="90" y="258" width="140" height="52" rx="8"/>
+            <text class="t-name" x="160" y="280">大模型</text>
+            <text class="t-sub" x="160" y="299">（在云端）</text>
+          </g>
+
+          <!-- 六条箭头：每条由 线段 line ＋ 三角箭头 head ＋ 标签底色 pill（尺寸由脚本量出）＋ 文字 组成。
+               竖向两条一对：左边向下、右边向上；横向两条一对：上边向右、下边向左 -->
+          <g id="e-ask" class="edge">
+            <line x1="140" y1="64" x2="140" y2="133"/>
+            <polygon class="head" points="134,132 146,132 140,141"/>
+            <rect class="pill" rx="4"/>
+            <text class="t-edge" x="128" y="100" text-anchor="end">提问</text>
+          </g>
+          <g id="e-answer" class="edge">
+            <line x1="180" y1="144" x2="180" y2="71"/>
+            <polygon class="head" points="174,72 186,72 180,63"/>
+            <rect class="pill" rx="4"/>
+            <text class="t-edge" x="192" y="100">回答</text>
+          </g>
+          <g id="e-run" class="edge">
+            <line x1="224" y1="163" x2="297" y2="163"/>
+            <polygon class="head" points="296,157 296,169 305,163"/>
+            <rect class="pill" rx="4"/>
+            <text class="t-edge" x="264" y="156" text-anchor="middle">执行工具</text>
+          </g>
+          <g id="e-result" class="edge">
+            <line x1="304" y1="179" x2="231" y2="179"/>
+            <polygon class="head" points="232,173 232,185 223,179"/>
+            <rect class="pill" rx="4"/>
+            <text class="t-edge" x="264" y="198" text-anchor="middle">返回结果</text>
+          </g>
+          <g id="e-send" class="edge">
+            <line x1="140" y1="200" x2="140" y2="247"/>
+            <polygon class="head" points="134,246 146,246 140,255"/>
+            <rect class="pill" rx="4"/>
+            <text class="t-edge" x="128" y="236" text-anchor="end">发送整个上下文</text>
+          </g>
+          <g id="e-return" class="edge">
+            <line x1="180" y1="256" x2="180" y2="208"/>
+            <polygon class="head" points="174,209 186,209 180,200"/>
+            <rect class="pill" rx="4"/>
+            <text class="t-edge" x="192" y="236">返回：调用工具 / 最终回答</text>
+          </g>
+        </svg>
+
+        <!-- 角色说明：新术语就在图下面解释，常显 -->
+        <ul class="roles">
+          <li><b>大模型</b>：只做一件事——读上下文，输出“下一步”（文字）。不能读文件，不能联网。</li>
+          <li><b>Agent 程序（运行时）</b>：你写的代码。负责循环、调用模型、真正执行工具、维护上下文。</li>
+          <li><b>工具</b>：普通的函数。能读文件、查数据库、执行命令，由运行时调用。</li>
+        </ul>
+      </section>
+
+      <!-- 当前步骤说明：轮到谁、发生了什么、为什么、哪里变了 -->
+      <section class="card step" aria-live="polite">
+        <p class="turn">轮到<span id="turn" class="turn-value"></span></p>
+        <h2 id="stepTitle"></h2>
+        <dl class="facts">
+          <div class="row"><dt>发生了什么</dt><dd id="what"></dd></div>
+          <div class="row"><dt>为什么</dt><dd id="why"></dd></div>
+          <div class="row"><dt>哪里变了</dt><dd id="change"></dd></div>
+          <div class="row row-note" id="noteRow"><dt>备注</dt><dd id="note"></dd></div>
+        </dl>
+      </section>
+
+      <!-- 导航：上一步／下一步、进度、可直接点击的步骤序号。只控制本地演示，不发任何请求 -->
+      <nav class="nav" aria-label="步骤导航">
+        <div class="nav-row">
+          <button id="prev" type="button">上一步</button>
+          <span id="pos" class="pos"></span>
+          <button id="next" type="button">下一步</button>
+        </div>
+        <div class="dots" id="dots"></div>
+      </nav>
+
+    </div>
+
+    <!-- 上下文面板：消息列表随步骤逐条增加，本步新增的一条高亮 -->
+    <aside class="card panel" aria-label="上下文面板">
+      <h2>上下文：消息记录</h2>
+      <p class="panel-note">系统提示和工具清单也会随请求发给模型，这里没有列出。</p>
+      <p class="meta"><b id="msgCount"></b> · <b id="modelCount"></b></p>
+      <ol class="ctx" id="ctxList"></ol>
+    </aside>
+  </div>
+
+  <footer class="foot">
+    <p>术语：工具调用（tool call）· 工具结果（tool result）· 上下文（context）。</p>
+    <p>依据 OpenAI《<a href="https://developers.openai.com/api/docs/guides/function-calling">Function calling</a>》与 Anthropic《<a href="https://platform.claude.com/docs/en/agents-and-tools/tool-use/how-tool-use-works">Tool use</a>》文档描述的基本流程绘制：模型自己不执行任何操作，只输出工具调用请求；运行时执行工具、把结果加回上下文，再重新调用模型，直到模型不再请求工具或达到步数上限。为便于演示，这里的上下文只增不减；真实产品还可能压缩或裁剪历史。</p>
+  </footer>
+
+</div>
+
+<script>
+  // ===== 每步数据。换主题时主要改这里（和上面的 SVG） =====
+  // turn：轮到谁；title／what／why／note：讲什么；callsModel：本步是否调用了一次模型；
+  // add：本步新增的上下文消息（role 取 user／model／tool）；hl：本步高亮的图元 id。
+  const steps = [
+    {
+      turn: 'Agent 程序',
+      title: '用户提问，问题进入上下文',
+      what: '用户的问题被包装成第 1 条消息，放进“上下文”。',
+      why: '模型看不到你的屏幕和文件，它每次只能看到上下文里的内容。',
+      note: '',
+      callsModel: false,
+      add: { role: 'user', text: 'README 和 CI 配置（.github/workflows/ci.yml）里的 Python 版本一致吗？' },
+      hl: ['n-user', 'e-ask', 'n-agent'],
+    },
+    {
+      turn: '大模型',
+      title: '第 1 次调用模型：模型请求调用工具',
+      what: '运行时把整个上下文发给模型。模型读完后，输出一个“工具调用请求”：read_file("README.md")。',
+      why: '模型自己读不了文件，它只能“请求”运行时去读。此刻文件还没有被读。',
+      note: '',
+      callsModel: true,
+      add: { role: 'model', text: '请求调用工具：read_file("README.md")' },
+      hl: ['n-agent', 'e-send', 'e-return', 'n-model'],
+    },
+    {
+      turn: 'Agent 程序 → 工具',
+      title: '运行时执行工具，结果进入上下文',
+      what: '运行时发现模型要调用工具，于是真正去读文件，并把读到的内容作为一条“工具结果”追加到上下文。',
+      why: '能碰到文件的是运行时，不是模型。结果不放进上下文，模型就看不到。',
+      note: '如果读取失败，通常也把错误信息作为结果放进上下文，让模型决定下一步（两家文档都推荐这样做，但具体由你的程序或框架决定）。',
+      callsModel: false,
+      add: { role: 'tool', text: '## 环境\n需要 Python 3.12' },
+      hl: ['n-agent', 'e-run', 'e-result', 'n-tool'],
+    },
+    {
+      turn: '大模型',
+      title: '第 2 次调用模型：再请求一次工具',
+      what: '模型看到了 README 里的版本号，但还缺 CI 配置，于是再次输出工具调用请求：read_file(".github/workflows/ci.yml")。',
+      why: '模型每次只决定“下一步”。信息不够就再请求一次工具——这就是“循环”。',
+      note: '',
+      callsModel: true,
+      add: { role: 'model', text: '请求调用工具：read_file(".github/workflows/ci.yml")' },
+      hl: ['n-agent', 'e-send', 'e-return', 'n-model'],
+    },
+    {
+      turn: 'Agent 程序 → 工具',
+      title: '运行时再次执行工具，结果进入上下文',
+      what: "读到 CI 配置里的 python-version: '3.11'，作为第 5 条消息追加。",
+      why: '每调用一次模型，都要带上此前的全部历史（多数框架由运行时重发整个上下文），所以上下文越来越长、越来越占窗口；真实产品会用压缩或裁剪来控制长度。',
+      note: '',
+      callsModel: false,
+      add: { role: 'tool', text: "python-version: '3.11'" },
+      hl: ['n-agent', 'e-run', 'e-result', 'n-tool'],
+    },
+    {
+      turn: '大模型 → Agent 程序 → 用户',
+      title: '第 3 次调用模型：给出最终回答，循环结束',
+      what: '两份内容都在上下文里，模型这次没有请求工具，直接输出回答。运行时看到“没有工具调用请求”，结束循环，把回答交给用户。',
+      why: '循环的停止条件就是：模型不再请求工具。',
+      note: '另一种结束：步数到达上限。上限由运行时或开发者设置，不是模型自带的；到了上限通常以报错或异常收场，需要程序处理。',
+      callsModel: true,
+      add: { role: 'model', text: '不一致：README 要求 3.12，CI 用的是 3.11。建议把两者改成一致。' },
+      hl: ['n-model', 'e-return', 'n-agent', 'e-answer', 'n-user'],
+    },
+  ];
+
+  // 消息角色 → 面板里显示的文字标签
+  const ROLE_LABEL = { user: '用户', model: '模型', tool: '工具结果' };
+
+  let i = 0; // 当前步的下标（从 0 起）
+  const $ = id => document.getElementById(id);
+  const fig = $('fig');
+  const hlEls = Array.from(fig.querySelectorAll('.node, .edge')); // 总图里所有可高亮的图元
+  const els = {
+    turn: $('turn'), title: $('stepTitle'), what: $('what'), why: $('why'),
+    note: $('note'), noteRow: $('noteRow'), change: $('change'),
+    msgCount: $('msgCount'), modelCount: $('modelCount'), ctx: $('ctxList'),
+    pos: $('pos'), prev: $('prev'), next: $('next'), dots: $('dots'),
+  };
+
+  // “到第 k 步为止应有的消息／累计调用模型的次数”：只由 k 决定，不看当前画面
+  const messagesUpTo = k => steps.slice(0, k + 1).filter(s => s.add).map(s => s.add);
+  const callsUpTo = k => steps.slice(0, k + 1).filter(s => s.callsModel).length;
+
+  // 给每个箭头标签量一块底色区域（按加粗后的宽度量），高亮时才显示
+  function fitPills() {
+    fig.querySelectorAll('.edge').forEach(g => {
+      const wasOn = g.classList.contains('on');
+      g.classList.add('on');
+      const box = g.querySelector('text').getBBox();
+      g.classList.toggle('on', wasOn);
+      const pill = g.querySelector('.pill');
+      pill.setAttribute('x', box.x - 4);
+      pill.setAttribute('y', box.y - 2);
+      pill.setAttribute('width', box.width + 8);
+      pill.setAttribute('height', box.height + 4);
+    });
+  }
+
+  function buildDots() {
+    steps.forEach((s, k) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'dot';
+      b.textContent = k + 1;
+      b.setAttribute('aria-label', '第 ' + (k + 1) + ' 步：' + s.title);
+      b.onclick = () => go(k);
+      els.dots.appendChild(b);
+    });
+  }
+
+  // ===== 按第 i 步整体重绘：四个地方同步更新 =====
+  function render() {
+    const s = steps[i];
+
+    // 1) 总图：只切换高亮，位置不动
+    hlEls.forEach(el => el.classList.toggle('on', s.hl.includes(el.id)));
+
+    // 2) 步骤说明：内容一律用 textContent 写入，不拼 HTML
+    els.turn.textContent = s.turn;
+    els.title.textContent = s.title;
+    els.what.textContent = s.what;
+    els.why.textContent = s.why;
+    els.note.textContent = s.note;
+    els.noteRow.hidden = !s.note;
+
+    // 3) 上下文面板：按“到第 i 步为止应有的消息”整表重建，本步新增的标为 new
+    const msgs = messagesUpTo(i);
+    const before = messagesUpTo(i - 1).length;
+    const calls = callsUpTo(i);
+    const callsBefore = callsUpTo(i - 1);
+    els.ctx.replaceChildren(...msgs.map((m, k) => {
+      const li = document.createElement('li');
+      li.className = 'm-' + m.role + (s.add && k === msgs.length - 1 ? ' new' : '');
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = ROLE_LABEL[m.role];
+      const body = document.createElement('span');
+      body.className = 'body';
+      body.textContent = m.text;
+      li.append(tag, body);
+      return li;
+    }));
+    els.msgCount.textContent = msgs.length + ' 条';
+    els.modelCount.textContent = '已调用模型 ' + calls + ' 次';
+    els.change.textContent = '上下文 ' + before + ' → ' + msgs.length + ' 条；已调用模型 ' + callsBefore + ' → ' + calls + ' 次';
+
+    // 4) 导航：进度文字、首尾禁用、当前序号
+    els.pos.textContent = '第 ' + (i + 1) + ' 步 / 共 ' + steps.length + ' 步';
+    els.prev.disabled = i === 0;
+    els.next.disabled = i === steps.length - 1;
+    Array.from(els.dots.children).forEach((d, k) => {
+      if (k === i) d.setAttribute('aria-current', 'step');
+      else d.removeAttribute('aria-current');
+    });
+  }
+
+  // 跳到第 n 步（下标），越界自动夹在首尾
+  function go(n) {
+    i = Math.max(0, Math.min(steps.length - 1, n));
+    render();
+  }
+
+  els.prev.onclick = () => go(i - 1);
+  els.next.onclick = () => go(i + 1);
+  // 键盘：← → 切换步骤。监听挂在 document 上，焦点在哪都能用
+  document.addEventListener('keydown', e => {
+    if (e.key === 'ArrowRight') { e.preventDefault(); go(i + 1); }
+    else if (e.key === 'ArrowLeft') { e.preventDefault(); go(i - 1); }
+  });
+  // 窄屏字号会随窗口宽度变，箭头标签底色要重新量
+  window.addEventListener('resize', fitPills);
+
+  buildDots();
+  fitPills();
+  render();
+</script>
+</body>
+</html>
